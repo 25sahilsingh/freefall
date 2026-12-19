@@ -28,6 +28,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::atspi::ScreenWindow;
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
@@ -46,6 +47,9 @@ struct Atoms {
     wm_pid: u32,
     wm_state: u32,
     wm_state_hidden: u32,
+    wm_name: u32,
+    utf8_string: u32,
+    gtk_frame_extents: u32,
 }
 
 /// One X connection with what every backend needs from it.
@@ -69,6 +73,9 @@ impl X11 {
             wm_pid: atom(b"_NET_WM_PID")?,
             wm_state: atom(b"_NET_WM_STATE")?,
             wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
+            wm_name: atom(b"_NET_WM_NAME")?,
+            utf8_string: atom(b"UTF8_STRING")?,
+            gtk_frame_extents: atom(b"_GTK_FRAME_EXTENTS")?,
         };
         Ok(X11 {
             conn,
@@ -172,6 +179,38 @@ impl X11 {
         ids.into_iter()
             .filter_map(|id| self.describe(id))
             .filter(|w| w.pid.is_some())
+            .collect()
+    }
+
+    /// The target's windows, minimized ones too, to place elements whose application
+    /// reports positions inside its windows only (GTK 4).
+    pub fn target_windows(&self, target: TargetBinding) -> Vec<ScreenWindow> {
+        windows::owned(&self.list(), &ProcProbe)
+            .into_iter()
+            .filter(|o| o.owner == target)
+            .map(|o| {
+                let title = self
+                    .conn
+                    .get_property(false, o.win.id, self.atoms.wm_name, self.atoms.utf8_string, 0, 1024)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                    .unwrap_or_default();
+                let popup = self
+                    .conn
+                    .get_window_attributes(o.win.id)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|a| a.override_redirect);
+                let shadow = self.prop32(o.win.id, self.atoms.gtk_frame_extents, AtomEnum::CARDINAL, 4);
+                ScreenWindow {
+                    title,
+                    rect: windows::without_shadow(o.win.rect, &shadow),
+                    popup,
+                    visible: o.win.viewable && !o.win.hidden,
+                }
+            })
+            .filter(|w| w.visible || !w.popup)
             .collect()
     }
 

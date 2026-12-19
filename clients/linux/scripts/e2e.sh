@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Linux end-to-end test of the real backends: Xvfb, a private session bus,
-# at-spi2-core and two GTK fixture windows (the target, and another app
-# stacked over it). Runs on Linux only (CI: ubuntu-latest). Nothing on a
-# real screen is captured or touched: each run starts its own display.
+# at-spi2-core, two GTK 3 fixture windows (the target, and another app
+# stacked over it) and a GTK 4 one. Runs on Linux only (CI: ubuntu-latest).
+# Nothing on a real screen is captured or touched: each run starts its own
+# display.
 #
 # Ubuntu packages:
-#   sudo apt-get install -y xvfb at-spi2-core dbus dbus-x11 python3-gi gir1.2-gtk-3.0
+#   sudo apt-get install -y xvfb at-spi2-core dbus dbus-x11 python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0
 #
 # Set FREEFALL_PYTHON to a Python with the brain installed to also run the
 # whole client against the brain with the scripted fake model.
@@ -56,6 +57,9 @@ if ! read -r DISPLAY_NUM <"$SCRATCH/display" || [[ ! "$DISPLAY_NUM" =~ ^[0-9]+$ 
 fi
 printf 'Xvfb ready on display :%s\n' "$DISPLAY_NUM"
 export DISPLAY=":$DISPLAY_NUM"
+# From a Wayland desktop too: the fixtures and the client must not find it.
+unset WAYLAND_DISPLAY
+export XDG_SESSION_TYPE=x11 GDK_BACKEND=x11
 
 # The accessibility bus (at-spi2-core). The registry daemon starts on demand.
 LAUNCHER=""
@@ -71,25 +75,29 @@ PIDS+=($!)
 export NO_AT_BRIDGE=0 GTK_A11Y=atspi
 sleep 0.5
 
-start_fixture() { # status name color x y
+start_fixture() { # script status name [args]
+  local script=$1 name=$3
+  shift
   rm -f "$1"
-  "$FIXTURE_PYTHON" "$ROOT/clients/linux/fixtures/gtk_fixture.py" "$1" --name "$2" --color "$3" --at "$4" "$5" \
-    >"$1.log" 2>&1 &
+  "$FIXTURE_PYTHON" "$ROOT/clients/linux/fixtures/$script" "$1" --name "$name" "${@:3}" >"$1.log" 2>&1 &
   PIDS+=($!)
   for _ in $(seq 200); do
     [ -s "$1" ] && return 0
     sleep 0.05
   done
-  echo "fixture $2 did not start:" >&2
+  echo "fixture $name did not start:" >&2
   cat "$1.log" >&2
   exit 1
 }
 
-start_fixture "$SCRATCH/target.json" freefall-fixture '#2050c0' 100 100
-start_fixture "$SCRATCH/other.json" freefall-other '#e02020' 300 200
+start_fixture gtk_fixture.py "$SCRATCH/target.json" freefall-fixture --color '#2050c0' --at 100 100
+start_fixture gtk_fixture.py "$SCRATCH/other.json" freefall-other --color '#e02020' --at 300 200
+# Drawn on the CPU: Xvfb has no GPU.
+GSK_RENDERER=cairo start_fixture gtk4_fixture.py "$SCRATCH/gtk4.json" freefall-gtk4
 sleep 0.5
 
 export FREEFALL_LINUX_E2E=1
 export FREEFALL_FIXTURE_STATUS="$SCRATCH/target.json"
 export FREEFALL_OTHER_STATUS="$SCRATCH/other.json"
-cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux --test xvfb_e2e -- --nocapture
+export FREEFALL_GTK4_STATUS="$SCRATCH/gtk4.json"
+cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux --test xvfb_e2e -- --nocapture --test-threads=1

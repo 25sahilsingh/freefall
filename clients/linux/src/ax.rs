@@ -6,11 +6,16 @@ use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
-use crate::atspi::{self, Listed, PRESS_ACTIONS, Source};
+use crate::atspi::{self, Listed, PRESS_ACTIONS, ScreenWindow, Source};
+
+/// Lists the target's windows on the screen.
+pub type WindowList = Box<dyn Fn(TargetBinding) -> Vec<ScreenWindow>>;
 
 pub struct AtspiAx<S: Source> {
     pub src: S,
     probe: Box<dyn ProcessProbe>,
+    /// None where no client can ask (Wayland).
+    windows: Option<WindowList>,
     /// Objects behind the last tree read (the session re-reads right before acting).
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
@@ -21,15 +26,24 @@ impl<S: Source> AtspiAx<S> {
         AtspiAx {
             src,
             probe,
+            windows: None,
             listed: Vec::new(),
             last_target: None,
         }
+    }
+
+    /// Place applications that report window-relative positions (GTK 4) with
+    /// this list.
+    pub fn with_windows(mut self, windows: WindowList) -> Self {
+        self.windows = Some(windows);
+        self
     }
 }
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
+        let windows = self.windows.as_ref().map(|list| list(target));
+        let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame, windows)?;
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)

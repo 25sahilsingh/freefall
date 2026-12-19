@@ -284,10 +284,17 @@ mod linux {
                     Ok(()) => (Some(monitor), None),
                     Err(err) => (None, Some(err)),
                 };
+                let list: Option<ax::WindowList> = match target {
+                    Some(_) => {
+                        let x = x11::X11::connect()?;
+                        Some(Box::new(move |t| x.target_windows(t)))
+                    }
+                    None => None,
+                };
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(atspi, list),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -320,7 +327,7 @@ mod linux {
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: ax_backend(atspi, None),
                         input,
                         probe: Box::new(ProcProbe),
                     },
@@ -332,10 +339,11 @@ mod linux {
         }
     }
 
-    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
-        match atspi {
-            Some(src) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
-            None => Box::new(NoAccessibility),
+    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>, windows: Option<ax::WindowList>) -> Box<dyn Accessibility> {
+        match (atspi, windows) {
+            (Some(src), Some(list)) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe)).with_windows(list)),
+            (Some(src), None) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
+            (None, _) => Box::new(NoAccessibility),
         }
     }
 

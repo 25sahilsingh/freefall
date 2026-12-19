@@ -46,6 +46,21 @@ pub fn owned(windows: &[X11Window], probe: &dyn ProcessProbe) -> Vec<Owned> {
         .collect()
 }
 
+/// A window without the shadow it draws itself: `_GTK_FRAME_EXTENTS` holds
+/// its left, right, top and bottom width, and is not set without one.
+pub fn without_shadow(rect: [i32; 4], extents: &[u32]) -> [i32; 4] {
+    let [left, right, top, bottom] = match extents {
+        [l, r, t, b] => [*l, *r, *t, *b].map(|v| i32::try_from(v).unwrap_or(0)),
+        _ => return rect,
+    };
+    [
+        rect[0].saturating_add(left),
+        rect[1].saturating_add(top),
+        rect[2].saturating_sub(left).saturating_sub(right),
+        rect[3].saturating_sub(top).saturating_sub(bottom),
+    ]
+}
+
 pub fn infos(owned: &[Owned]) -> Vec<WindowInfo> {
     owned
         .iter()
@@ -268,6 +283,15 @@ mod tests {
         assert!(!t.painted(7), "client area changed");
         t.forget(7);
         assert!(!t.tracked(7));
+    }
+
+    #[test]
+    fn a_window_loses_the_shadow_it_draws_itself() {
+        assert_eq!(
+            without_shadow([500, 200, 428, 329], &[14, 14, 12, 17]),
+            [514, 212, 400, 300]
+        );
+        assert_eq!(without_shadow([500, 200, 400, 300], &[]), [500, 200, 400, 300]);
     }
 
     #[test]

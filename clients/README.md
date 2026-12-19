@@ -60,6 +60,12 @@ names this flag.
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 
+GTK 4 apps report positions inside their own windows only. On X11 the client
+places their elements with the window list (title, size and, for popovers,
+the popup's own window); a window it cannot tell apart from another lists no
+elements. On Wayland no client can ask where a window is, so there the
+positions of GTK 4 elements are still wrong.
+
 Background mode needs a working stop monitor: without one (no XInput2, or a
 stop shortcut the compositor did not bind) only dry-run and guide run.
 Portal calls time out (10 s for a call, 120 s for a dialog answer).

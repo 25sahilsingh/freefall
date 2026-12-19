@@ -14,10 +14,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, AxAction, Capture, Input};
+use freefall_client_core::backend::{Accessibility, AxAction, Backends, Capture, Input};
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{CaptureScope, ProcessProbe, TargetBinding, element_table, plan_capture};
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{AxElement, Mode};
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 use freefall_client_core::safety::{EVENT_TAG, UserEventKind};
 use freefall_linux::atspi_dbus::DbusSource;
@@ -26,6 +26,8 @@ use freefall_linux::monitor::ChannelMonitor;
 use freefall_linux::proc::ProcProbe;
 use freefall_linux::x11::{X11, X11Capture, XTestInput, start_monitor};
 use serde_json::Value;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt as _};
 
 fn enabled() -> bool {
     if std::env::var("FREEFALL_LINUX_E2E").as_deref() == Ok("1") {
@@ -61,6 +63,113 @@ fn binding(var: &str) -> TargetBinding {
 
 fn is_red(p: &[u8]) -> bool {
     p[0] > 150 && p[1] < 100 && p[2] < 100
+}
+
+/// Move the mapped window whose WM_CLASS names `class` (Xvfb has no window manager).
+fn move_window(class: &str, x: i32, y: i32) {
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let mut moved = 0;
+    for w in conn.query_tree(root).unwrap().reply().unwrap().children {
+        let value = conn
+            .get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value;
+        let size = conn.get_geometry(w).unwrap().reply().unwrap();
+        if size.width > 1 && value.split(|b| *b == 0).any(|s| s == class.as_bytes()) {
+            conn.configure_window(w, &ConfigureWindowAux::new().x(x).y(y))
+                .unwrap()
+                .check()
+                .unwrap();
+            moved += 1;
+        }
+    }
+    assert_eq!(moved, 1, "one {class} window");
+}
+
+/// Where a pure colour is drawn on the screen, `[x1, y1, x2, y2]`.
+fn drawn(color: [u8; 3]) -> Option<[i64; 4]> {
+    let mut full = X11Capture::new(X11::connect().unwrap(), None).unwrap();
+    let bounds = full.display_bounds(1).unwrap();
+    let plan = plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    let (canvas, _) = full.grab_canvas(1, &plan).unwrap();
+    let at = |i: usize| ((i as u32 % canvas.width) as i64, (i as u32 / canvas.width) as i64);
+    canvas
+        .rgb
+        .chunks(3)
+        .enumerate()
+        .filter(|(_, p)| *p == color)
+        .map(|(i, _)| at(i))
+        .fold(None, |b: Option<[i64; 4]>, (x, y)| {
+            Some(b.map_or([x, y, x, y], |b| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]))
+        })
+}
+
+/// GTK 4 reports positions relative to its window: the listed elements must
+/// still lie where the screen shows them, in the window and in a popover.
+#[test]
+fn gtk4_elements_are_listed_where_they_are_drawn() {
+    if !enabled() {
+        return;
+    }
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const RED: [u8; 3] = [255, 0, 0];
+    move_window("freefall-gtk4", 800, 400);
+    let mut real = freefall_linux::real_backends(Mode::Background, Some("freefall-gtk4")).unwrap();
+    let target = real.target.unwrap();
+    assert_eq!(target, binding("FREEFALL_GTK4_STATUS"));
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-gtk4".into(),
+    };
+    let bounds = real.backends.capture.display_bounds(1).unwrap();
+    let table = |b: &mut Backends| {
+        let mut plan = None;
+        wait_for("a Private frame", || {
+            plan = plan_capture(&scope, bounds, &b.capture.windows()).ok();
+            plan.is_some()
+        });
+        let region = plan.unwrap().region;
+        let size = [region[2] as u32, region[3] as u32];
+        let tree = b.ax.tree(target, region, size).unwrap();
+        (element_table(&tree, target, size).0, region)
+    };
+    let centre_is_on = |color: [u8; 3], title: &str, table: &[AxElement], region: [f64; 4]| {
+        let e = table
+            .iter()
+            .find(|e| e.role == "button" && e.title.as_deref() == Some(title))
+            .unwrap_or_else(|| panic!("{title} is not listed: {table:?}"));
+        let (x, y) = (region[0] as i64 + e.x + e.w / 2, region[1] as i64 + e.y + e.h / 2);
+        let d = drawn(color).unwrap_or_else(|| panic!("{title} is not drawn"));
+        assert!(
+            (d[0]..=d[2]).contains(&x) && (d[1]..=d[3]).contains(&y),
+            "{title} is listed at {x},{y} but drawn at {d:?}"
+        );
+        e.clone()
+    };
+
+    let (listed, region) = table(&mut real.backends);
+    let press = centre_is_on(GREEN, "Press me", &listed, region);
+    // GTK 4 lists a menu button twice: a wrapper without an action, then the
+    // toggle button inside it.
+    let more = listed
+        .iter()
+        .rfind(|e| e.role == "button" && e.title.as_deref() == Some("More"))
+        .unwrap_or_else(|| panic!("More is not listed: {listed:?}"));
+    assert_eq!(real.backends.ax.act(target, &press, &AxAction::Press), Ok("ax-press"));
+    wait_for("the press", || status("FREEFALL_GTK4_STATUS")["pressed"] == 1);
+
+    // The popover is a window of its own.
+    assert_eq!(real.backends.ax.act(target, more, &AxAction::Press), Ok("ax-press"));
+    wait_for("the popover", || drawn(RED).is_some());
+    let (listed, region) = table(&mut real.backends);
+    let remove = centre_is_on(RED, "Remove", &listed, region);
+    assert_eq!(real.backends.ax.act(target, &remove, &AxAction::Press), Ok("ax-press"));
+    wait_for("the second press", || status("FREEFALL_GTK4_STATUS")["removed"] == 1);
+    wait_for("the popover to close", || drawn(RED).is_none());
 }
 
 #[test]
